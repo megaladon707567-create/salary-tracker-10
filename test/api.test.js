@@ -1,15 +1,43 @@
-import test, { after, before } from 'node:test';
+import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { createApp } from '../src/server.js';
+import { createApp } from '../src/app.js';
+import { createDb } from '../src/db/index.js';
+import { sqliteDriver } from '../src/db/sqlite.js';
+import { tursoDriver } from '../src/db/turso.js';
+import { createServer } from '../src/server.js';
+import { fakeTurso } from './fake-turso.js';
 
-let server;
-let base;
-before(async () => {
-  server = createApp({ dbPath: ':memory:' });
+const listen = async (server) => {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  base = `http://127.0.0.1:${server.address().port}`;
+  return `http://127.0.0.1:${server.address().port}`;
+};
+
+for (const kind of ['sqlite', 'turso']) describe(kind, () => {
+const servers = [];
+let base;
+let db;
+before(async () => {
+  let driver = sqliteDriver(':memory:');
+  if (kind === 'turso') {
+    servers.push(fakeTurso('secret'));
+    driver = tursoDriver(await listen(servers[0]), 'secret');
+  }
+  db = await createDb(driver);
+  servers.push(createServer(createApp(db)));
+  base = await listen(servers.at(-1));
 });
-after(() => { server.close(); server.closeAllConnections(); });
+after(() => servers.forEach((s) => { s.close(); s.closeAllConnections(); }));
+
+test('транзакция откатывается целиком', async () => {
+  const add = (id) => ["INSERT INTO attempt VALUES (?, 1, 0)", id];
+  await assert.rejects(db.batch([add('a'), add('b'), add('a')]));
+  assert.equal(await db.get('SELECT * FROM attempt WHERE key = ?', 'b'), undefined);
+});
+
+test('слишком большой запрос отклоняется', async () => {
+  const res = await fetch(`${base}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'x'.repeat(70000) }) });
+  assert.equal(res.status, 413);
+});
 
 let n = 0;
 async function client() {
@@ -50,6 +78,8 @@ test('чужие данные недоступны', async () => {
   assert.equal((await b('PUT', `/api/jobs/${id}`, hourly)).status, 404);
   assert.equal((await b('POST', `/api/jobs/${id}/payments`, {})).status, 404);
   assert.equal((await b('DELETE', `/api/entries/${entry}`)).status, 404);
+  assert.equal((await a('DELETE', `/api/jobs/${id}`)).status, 200);
+  assert.deepEqual((await a('GET', '/api/jobs')).body, []);
   assert.deepEqual((await b('GET', '/api/jobs')).body, []);
 });
 
@@ -127,10 +157,12 @@ test('работа: смена даты начала и запрет менят�
 
 test('подбор пароля ограничен, удаление аккаунта требует пароль', async () => {
   const c = await client();
+  await newJob(c);
   assert.equal((await c('DELETE', '/api/account', { password: 'wrong' })).status, 403);
   assert.equal((await c('DELETE', '/api/account', { password: 'test-pass-1' })).status, 200);
   const codes = [];
   for (let i = 0; i < 11; i++) codes.push((await c('POST', '/api/login', { email: c.email, password: 'wrong-pass' })).status);
   assert.equal(codes[9], 401);
   assert.equal(codes[10], 429);
+});
 });

@@ -37,7 +37,7 @@ async function api(method, path, body) {
   } catch { throw new Error('Нет связи с сервером. Попробуйте ещё раз'); }
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && state.user) { state.user = null; render(); }
-  if (!res.ok) throw new Error(data.error ?? 'Не получилось выполнить запрос');
+  if (!res.ok) throw Object.assign(new Error(data.error ?? 'Не получилось выполнить запрос'), { status: res.status });
   return data;
 }
 
@@ -72,7 +72,12 @@ function toast(message, undo) {
     undo && h('button', { onclick: () => { close(); undo(); } }, 'Отменить')));
   toastTimer = setTimeout(close, 5000);
 }
-const guard = (fn) => async (...args) => { try { await fn(...args); } catch (e) { toast(e.message); } };
+let busy = false; // не даёт двойному нажатию отправить запрос дважды
+const guard = (fn) => async (...args) => {
+  if (busy) return;
+  busy = true;
+  try { await fn(...args); } catch (e) { toast(e.message); } finally { busy = false; }
+};
 
 /* ---------- Формы ---------- */
 const field = (label, input) => h('label', {}, h('span', {}, label), input);
@@ -498,4 +503,8 @@ async function refresh() {
 }
 window.addEventListener('hashchange', () => { state.selecting = null; $('#toast').replaceChildren(); render(); window.scrollTo(0, 0); });
 
-try { Object.assign(state, await api('GET', '/me')); await refresh(); } catch { state.user = null; render(); }
+try { Object.assign(state, await api('GET', '/me')); await refresh(); } catch (e) {
+  state.user = null;
+  render();
+  if (e.status !== 401) toast(e.message);
+}
